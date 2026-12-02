@@ -266,3 +266,38 @@ def test_async_thoughts_support_custom_methods_and_cancellation(
     torch.testing.assert_close(state.input_embeds, rows, rtol=0, atol=0)
     for actual, expected in zip(cache_kv(state.past_key_values), snapshots, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_fast_cacheback_selects_senders_concurrently_and_drains_failures(
+    senders: list[rclc.SenderState], monkeypatch: Any
+) -> None:
+    from rclc.fast import select
+
+    original = select.cacheback_many
+    barrier = threading.Barrier(2, timeout=10)
+
+    def meet(*args: Any, **kwargs: Any) -> Any:
+        barrier.wait()
+        return original(*args, **kwargs)
+
+    inbox: list[rclc.Delivery] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(select, "cacheback_many", meet)
+        rclc.transfer_sync(senders, inbox.append, "Who owns Cedar ?", ratio=4)
+    expected: list[rclc.Delivery] = []
+    reference = partial(cacheback, backend="reference")
+    rclc.transfer_sync(senders, expected.append, "Who owns Cedar ?", ratio=4, selector=reference)
+    for message, other in zip(inbox[0].messages, expected[0].messages, strict=True):
+        assert torch.equal(message.continuous_rows, other.continuous_rows)
+
+    finished: list[int] = []
+
+    def slow_then_fail(state: rclc.SenderState, ids: torch.Tensor, budget: int) -> list[int]:
+        if state is senders[0]:
+            raise ValueError("first sender failed")
+        finished.append(budget)
+        return [0]
+
+    with pytest.raises(ValueError, match="first sender failed"):
+        rclc.transfer_sync(senders, inbox.append, "Who owns Cedar ?", selector=slow_then_fail)
+    assert len(inbox) == 1

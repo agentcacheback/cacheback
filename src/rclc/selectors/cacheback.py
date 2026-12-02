@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
@@ -45,10 +45,37 @@ def cacheback_scores(sender: SenderState, request_ids: torch.Tensor) -> torch.Te
         return finite(support_score(*moments), "CacheBack")
 
 
+Backend = Literal["auto", "fast", "reference"]
+
+
+def uses_fast(sender: SenderState, backend: Backend) -> bool:
+    """Resolve the backend: auto takes the fast path whenever it reproduces the sender."""
+    from rclc.fast.select import fast_supported
+
+    if backend not in ("auto", "fast", "reference"):
+        raise ValueError("backend must be 'auto', 'fast' or 'reference'")
+    if backend == "reference":
+        return False
+    supported = fast_supported(sender)
+    if backend == "fast" and not supported:
+        raise ValueError("the fast CacheBack path supports dense Qwen3 senders only")
+    return supported
+
+
 def cacheback(
-    sender: SenderState, request_ids: torch.Tensor, budget: int, *, span_size: int = 16
+    sender: SenderState,
+    request_ids: torch.Tensor,
+    budget: int,
+    *,
+    span_size: int = 16,
+    backend: Backend = "auto",
 ) -> list[int]:
     """Select the resolved budget from validated state, keeping its first row and latent tail."""
+    if uses_fast(sender, backend):
+        from rclc.fast.select import cacheback_many
+
+        selected = cacheback_many(sender, [request_ids], [budget], span_size=span_size)[0]
+        return cast(list[int], cast(Any, selected).tolist())
     if not selects(sender, budget, span_size):
         return list(range(sender.input_embeds.shape[0]))
     scores = cacheback_scores(sender, request_ids)

@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from rclc._async import run_in_worker
+from rclc._async import gather_all, run_in_worker
 from rclc.latent import selected_state
 from rclc.message import Message, Representation, encode_message
 from rclc.reasoning import Reasoning, ReasoningContext, apply_reasoning, resolve_options
@@ -23,8 +23,9 @@ from rclc.selectors import Selector, cacheback, chunkkv, qsnap
 if TYPE_CHECKING:
     from rclc.hf import Agent, HFReceiver, PreparedRequest
 
-# Snapshots and selection serialize; use separate processes for model isolation.
+# Snapshots and lock-holding selection serialize; the fast CacheBack path runs concurrently.
 _PREPARATION_LOCK = threading.Lock()
+_CUDA_STREAM_SEM = threading.Semaphore(4)
 
 
 def validate_model(model: Any) -> None:
@@ -133,49 +134,164 @@ def _selection_indices(
     return indices
 
 
+def _lock_free(selector: Selector, sender: SenderState) -> bool:
+    """Return whether selection is the built-in fast CacheBack, which shares no global state."""
+    from rclc.selectors.cacheback import uses_fast
+
+    function = selector.func if isinstance(selector, partial) else selector
+    if function is not cacheback:
+        return False
+    options = selector.keywords if isinstance(selector, partial) else {}
+    return uses_fast(sender, options.get("backend", "auto"))
+
+
+def _extract_selected(
+    sender: SenderState,
+    selected: object,
+    selection_budget: int,
+    representation: Representation,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Validate selected positions and gather rows and optional token IDs on device."""
+    with torch.inference_mode():
+        indices = _selection_indices(
+            selected, sender.input_embeds.shape[0], selection_budget, sender.input_embeds.device
+        )
+        rows = sender.input_embeds.index_select(0, indices)
+        ids = sender.token_ids
+        selected_ids = None if ids is None else ids.index_select(0, indices.to(ids.device))
+        if representation == "token_ids+continuous" and selected_ids is not None:
+            discrete = selected_ids >= 0
+            weight = sender.model.get_input_embeddings().weight
+            token_rows = weight.index_select(0, selected_ids[discrete].to(weight.device))
+            if not torch.equal(rows[discrete.to(rows.device)], token_rows):
+                raise ValueError(
+                    "token_ids do not reproduce the sender's selected input embeddings"
+                )
+    return rows, selected_ids, indices
+
+
+def _fast_span_size(selector: Selector) -> int:
+    """Read the span_size keyword from a cacheback partial, defaulting to 16."""
+    options = selector.keywords if isinstance(selector, partial) else {}
+    return cast(int, options.get("span_size", 16))
+
+
 def _select_rows(
     sender: SenderState,
     request_ids: torch.Tensor,
     selection_budget: int,
     representation: Representation,
     selector: Selector,
+    *,
+    use_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Select and validate input rows without holding a lock across caller awaits."""
+    """Select and validate input rows; only the lock-free fast CacheBack path skips the lock."""
+    fast = _lock_free(selector, sender)
+    if fast and use_stream and sender.input_embeds.device.type == "cuda":
+        with _CUDA_STREAM_SEM:
+            stream = torch.cuda.Stream(device=sender.input_embeds.device)
+            with torch.cuda.stream(stream):
+                result = _select_fast_direct(
+                    sender, request_ids, selection_budget, representation, selector
+                )
+            stream.synchronize()
+            return result
+    if fast:
+        return _select_fast_direct(sender, request_ids, selection_budget, representation, selector)
     with _PREPARATION_LOCK:
         selected = selector(sender, request_ids, selection_budget)
-        with torch.inference_mode():
-            indices = _selection_indices(
-                selected, sender.input_embeds.shape[0], selection_budget, sender.input_embeds.device
-            )
-            rows = sender.input_embeds.index_select(0, indices)
-            ids = sender.token_ids
-            selected_ids = None if ids is None else ids.index_select(0, indices.to(ids.device))
-            if representation == "token_ids+continuous" and selected_ids is not None:
-                discrete = selected_ids >= 0
-                weight = sender.model.get_input_embeddings().weight
-                token_rows = weight.index_select(0, selected_ids[discrete].to(weight.device))
-                if not torch.equal(rows[discrete.to(rows.device)], token_rows):
-                    raise ValueError(
-                        "token_ids do not reproduce the sender's selected input embeddings"
-                    )
-        return rows, selected_ids, indices
+        return _extract_selected(sender, selected, selection_budget, representation)
+
+
+def _select_fast_direct(
+    sender: SenderState,
+    request_ids: torch.Tensor,
+    selection_budget: int,
+    representation: Representation,
+    selector: Selector,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Run fast CacheBack directly on device, avoiding a GPU-to-CPU index roundtrip."""
+    from rclc.fast import select as fast_select
+
+    span = _fast_span_size(selector)
+    selected = fast_select.cacheback_many(
+        sender, [request_ids], [selection_budget], span_size=span
+    )[0]
+    return _extract_selected(sender, selected, selection_budget, representation)
+
+
+Selected = tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+
+
+async def _select_all(
+    states: list[SenderState],
+    tokens: list[torch.Tensor],
+    budgets: list[int],
+    representation: Representation,
+    selector: Selector,
+) -> list[Selected]:
+    """Select every sender: concurrently on the lock-free path, otherwise in sender order."""
+    concurrent = all(_lock_free(selector, state) for state in states)
+    multi_cuda = concurrent and len(states) > 1 and states[0].input_embeds.device.type == "cuda"
+
+    def select(state: SenderState, ids: torch.Tensor, count: int) -> Awaitable[Selected]:
+        return run_in_worker(
+            _select_rows, state, ids, count, representation, selector, use_stream=multi_cuda
+        )
+
+    pairs = list(zip(states, tokens, budgets, strict=True))
+    if concurrent:
+        return await gather_all([select(*pair) for pair in pairs])
+    return [await select(*pair) for pair in pairs]
+
+
+def _can_lockstep_batch(
+    states: list[SenderState], selector: Selector, context: ReasoningContext, full: bool
+) -> bool:
+    """Return whether opt-in lockstep batching applies to this transfer's sender/request grid."""
+    from rclc.fast.batch import batch_enabled
+
+    if not batch_enabled() or (full and context == "full_with_request"):
+        return False
+    model = states[0].model
+    return all(s.model is model and _lock_free(selector, s) for s in states)
+
+
+def _select_lockstep_grid(
+    states: list[SenderState],
+    ids: list[list[torch.Tensor]],
+    budgets: list[list[int]],
+    representation: Representation,
+    selector: Selector,
+) -> list[list[Selected]]:
+    """Score and extract all (request, sender) pairs in one pass over shared model weights."""
+    from rclc.fast.batch import cacheback_batch
+
+    requests = [row[0] for row in ids]
+    span = _fast_span_size(selector)
+    grid = cacheback_batch(states, requests, budgets, span_size=span)
+    return [
+        [
+            _extract_selected(sender, chosen, budget, representation)
+            for sender, chosen, budget in zip(states, q_chosen, q_budgets, strict=True)
+        ]
+        for q_chosen, q_budgets in zip(grid, budgets, strict=True)
+    ]
 
 
 async def _prepare_message(
     sender: SenderState,
     request_ids: torch.Tensor,
     budget: int,
+    selection: Selected,
     representation: Representation,
-    selector: Selector,
     reserve: int,
     reasoning: Reasoning | None,
     request: torch.Tensor | None,
     record_selection: bool,
 ) -> Message:
-    """Select within the budget, then await optional reasoning over the selection."""
-    rows, selected_ids, indices = await run_in_worker(
-        _select_rows, sender, request_ids, budget - reserve, representation, selector
-    )
+    """Await optional reasoning over one sender's selection, then encode the message."""
+    rows, selected_ids, indices = selection
     if reasoning is not None:
         state = await run_in_worker(selected_state, sender, rows, selected_ids)
         grown = await apply_reasoning(
@@ -458,6 +574,13 @@ async def _deliveries(
             for i, s in enumerate(senders)
         ]
     conditioned = context.endswith("_with_request")
+    preselected: list[list[Selected]] | None = None
+    all_counts = [fit(senders, planned) for planned in plans] if full else fitted
+    if _can_lockstep_batch(senders, selector, context, full):
+        grid_budgets = [[c - reserve for c in row] for row in all_counts]
+        preselected = await run_in_worker(
+            _select_lockstep_grid, senders, ids, grid_budgets, representation, selector
+        )
     deliveries: list[Delivery] = []
     for index, (query, tokens, planned) in enumerate(zip(requests, ids, plans, strict=True)):
         states = senders
@@ -466,20 +589,29 @@ async def _deliveries(
                 await apply_reasoning(s, reasoning, maximum, q, request_positions=q.shape[1])
                 for s, q in zip(senders, tokens, strict=True)
             ]
-        counts = fit(states, planned) if full else fitted[index]
+        counts = (
+            fit(states, planned) if (full and context == "full_with_request") else all_counts[index]
+        )
+        selections = (
+            preselected[index]
+            if preselected is not None
+            else await _select_all(
+                states, tokens, [count - reserve for count in counts], representation, selector
+            )
+        )
         messages = [
             await _prepare_message(
                 s,
                 q,
                 count,
+                chosen,
                 representation,
-                selector,
                 reserve,
                 reasoning if selected else None,
                 q if conditioned else None,
                 record_selection,
             )
-            for s, q, count in zip(states, tokens, counts, strict=True)
+            for s, q, count, chosen in zip(states, tokens, counts, selections, strict=True)
         ]
         deliveries.append(Delivery(query, tuple(messages)))
     return deliveries

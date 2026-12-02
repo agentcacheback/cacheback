@@ -42,6 +42,13 @@ class _Capture:
 
 _active: _Capture | None = None
 _registered = False
+# The implementation each config had before a capture swapped it, keyed by config identity.
+_swapped: dict[int, str] = {}
+
+
+def attention_implementation(config: object) -> str | None:
+    """Return a config's attention implementation, seeing through an in-progress capture swap."""
+    return _swapped.get(id(config), getattr(config, "_attn_implementation", None))
 
 
 def _register() -> None:
@@ -190,6 +197,7 @@ def run_capture(
         if int(private.get_seq_length()) != memory:
             private.crop(memory)
         snapshot = _snapshot_implementations(model, backbone)
+        _swapped.update({id(c): str(i) for c, i in snapshot if i is not None})
         try:
             set_attention_implementation(model, CAPTURE_IMPL)
             if config._attn_implementation != CAPTURE_IMPL:
@@ -215,5 +223,7 @@ def run_capture(
                     set_attention_implementation(backbone, implementation)
             finally:
                 _restore_implementations(snapshot)
+                for config, _ in snapshot:
+                    _swapped.pop(id(config), None)
     if sorted(capture.layers) != list(range(len(layer_types))):
         raise RuntimeError(f"selector capture saw layers {capture.layers}, not every layer")

@@ -40,7 +40,14 @@ Documentation = "https://github.com/agentcacheback/cacheback/blob/main/docs/api.
 Issues = "https://github.com/agentcacheback/cacheback/issues"
 
 [project.optional-dependencies]
-dev = ["ruff==0.15.20", "pyright==1.1.411", "pytest>=8.0"]
+dev = [
+  "ruff==0.15.20",
+  "pyright==1.1.411",
+  "pytest>=8.0",
+  "triton>=3.0; platform_system == 'Linux'",
+]
+kernels = ["triton>=3.0; platform_system == 'Linux'"]
+
 
 [tool.hatch.build.targets.sdist]
 include = ["/src/rclc", "/README.md", "/LICENSE", "/pyproject.toml"]
@@ -62,6 +69,7 @@ ignore = ["D203", "D213", "SIM105", "SIM102", "SIM108", "SIM103", "SIM118"]
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["D"]
 "scripts/*" = ["D", "T201"]
+"research/*" = ["T201"]
 "examples/*" = ["T201"]
 
 [tool.ruff.lint.pydocstyle]

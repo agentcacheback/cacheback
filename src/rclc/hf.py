@@ -303,8 +303,6 @@ class Agent(HFReceiver):
     @torch.inference_mode()
     def sender_state(self) -> SenderState:
         """Resolve current sender state, reusing a matching chat prefix when history grows."""
-        if self.engine is not None:
-            vllm.require_idle(self.engine)
         if self._pending_inputs is not None:
             raise ValueError("record the prepared continuation with agent.update before sending")
         state = self._state
@@ -328,7 +326,6 @@ class Agent(HFReceiver):
     def _generation_inputs(self, rows: torch.Tensor, output: int) -> dict[str, Any]:
         if self.engine is None:
             return super()._generation_inputs(rows, output)
-        vllm.require_idle(self.engine)
         return vllm.generation_inputs(rows[0], output)
 
     def _set_pending(self, inputs: dict[str, Any], ids: torch.Tensor, inherited: int) -> None:
@@ -553,7 +550,6 @@ class Agent(HFReceiver):
             )
         elif request_id is not None and prompt is None:
             raise ValueError("provide the exact captured prompt with request_id")
-        vllm.require_idle(self.engine)
         rows, inherited = None, 0
         if inputs is not None:
             rows, ids = self._continuation(inputs, vllm.completion_ids(generation))

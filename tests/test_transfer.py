@@ -12,6 +12,7 @@ import torch.nn.functional as functional
 
 from rclc import Delivery, SenderState, transfer_sync, transport
 from rclc._cache import cache_kv
+from rclc.fast import fold as fast_fold
 from rclc.selectors import _capture, _support, cacheback, chunkkv, qsnap
 from rclc.selectors.cacheback import cacheback_scores
 from rclc.selectors.chunkkv import chunkkv_scores
@@ -388,6 +389,7 @@ def test_failed_capture_restores_state_and_delivery_failures_propagate(
 
     with monkeypatch.context() as patch:
         patch.setattr(_support._SupportFold, "__call__", fail)
+        patch.setattr(fast_fold.SupportFold, "__call__", fail)
         with pytest.raises(RuntimeError, match="injected failure"):
             transfer_sync(senders, inbox.append, "Who owns Cedar ?", budget=35)
     assert inbox == []

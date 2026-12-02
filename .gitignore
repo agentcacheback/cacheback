@@ -33,3 +33,6 @@ checkpoints/
 .env
 .env.*
 *.key
+
+# Local git backups of unpushed work
+*.bundle

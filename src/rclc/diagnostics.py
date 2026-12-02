@@ -54,7 +54,6 @@ def _agent_issues(agent: Agent) -> list[str]:
         validate_model(agent.model)
         if agent.engine is not None:
             vllm.validate_binding_config(agent.engine)
-            vllm.require_idle(agent.engine)
     except (ValueError, RuntimeError) as error:
         return [str(error)]
     return []
