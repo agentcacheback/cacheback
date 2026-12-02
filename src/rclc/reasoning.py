@@ -6,13 +6,14 @@ import inspect
 from collections.abc import Awaitable
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import torch
 
 from rclc._async import run_in_worker
 from rclc._cache import cache_kv, clone_cache
-from rclc.latent import latent_mass, latent_mass_sync
+from rclc.latent import LatentRollout, latent_mass, latent_mass_sync
+from rclc.thoughts import norm_match
 
 if TYPE_CHECKING:
     from rclc.transport import SenderState
@@ -101,6 +102,19 @@ def _validate_cache(state: SenderState, result: SenderState) -> None:
         raise ValueError("reasoning must retain the cache prefix and append finite KV rows")
 
 
+def is_trusted(method: object) -> bool:
+    """Return whether a method is latent_mass or a norm_match rollout, proven bit-identical.
+
+    Experimental built-in thoughts are validated like custom methods.
+    """
+    target: object = cast("partial[object]", method).func if isinstance(method, partial) else method
+    if target in (latent_mass, latent_mass_sync):
+        return True
+    if type(target) is not LatentRollout:
+        return False
+    return cast(LatentRollout, target).thought is norm_match
+
+
 async def apply_reasoning(
     state: SenderState,
     method: Reasoning,
@@ -118,11 +132,7 @@ async def apply_reasoning(
     allowance = capacity if maximum is None else min(maximum, capacity)
     if allowance < 0:
         raise ValueError("reasoning context and request exceed the model context limit")
-    target: object = method
-    builtin = (target.func if isinstance(target, partial) else target) in (
-        latent_mass,
-        latent_mass_sync,
-    )
+    builtin = is_trusted(method)
     private = state if builtin else await run_in_worker(_private_state, state)
     request = None if request is None else request.clone()
     if inspect.iscoroutinefunction(method) or inspect.iscoroutinefunction(method.__call__):
