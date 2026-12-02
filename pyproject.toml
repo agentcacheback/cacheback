@@ -48,6 +48,8 @@ dev = [
 ]
 kernels = ["triton>=3.0; platform_system == 'Linux'"]
 
+[project.entry-points."vllm.general_plugins"]
+rclc = "rclc.capture.plugin:register"
 
 [tool.hatch.build.targets.sdist]
 include = ["/src/rclc", "/README.md", "/LICENSE", "/pyproject.toml"]

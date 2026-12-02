@@ -383,8 +383,10 @@ def test_vllm_capture_layouts_aliasing_and_explicit_unstable_opt_in(
         assert not connector._REQUESTED and not connector._EXTRACTED
         with monkeypatch.context() as patch:
             patch.setattr(engine, "has_unfinished_requests", lambda: True)
+            busy = bind(llm, backend="vllm", allow_unstable=pin == "0.26.0")
             with pytest.raises(RuntimeError, match="idle"):
-                bind(llm, backend="vllm", allow_unstable=pin == "0.26.0")
+                busy.update(ids[None])
+            assert busy.inspect()["cached_positions"] == 0 and not pending
         with monkeypatch.context() as patch:
             patch.setattr(engine.vllm_config.model_config, "enable_prompt_embeds", False)
             with pytest.raises(ValueError, match="enable_prompt_embeds"):

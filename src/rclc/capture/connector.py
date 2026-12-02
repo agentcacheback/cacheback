@@ -1,4 +1,9 @@
-"""Read-only Qwen3 capture for vLLM 0.11.1 and opt-in experimental 0.26.0."""
+"""Read-only Qwen3 capture for vLLM 0.11.1 and opt-in experimental 0.26.0.
+
+Two capture modes share one connector. Zero-copy capture pins a marked request's blocks when
+it finishes and releases them through ``get_finished``. The original dense mode gathers a
+request's prompt pages into new tensors at prefill end.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +12,18 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
-from typing import Any
+from typing import Any, cast
 
 import torch
 
 from rclc.capture.pages import DenseKV, ExtractSpec, LayerPages, extract_dense_kv, read_layer_pages
+from rclc.capture.pinned import (
+    EngineCaptures,
+    engine_captures,
+    engine_key,
+    find_capture,
+    pin_finished,
+)
 
 
 @dataclass
@@ -107,10 +119,18 @@ def get_capture(request_id: str) -> DenseKV:
         raise RuntimeError(f"Qwen3 extraction {request_id!r} produced no artifact") from error
 
 
+def has_dense_capture(request_id: str) -> bool:
+    """Return whether the dense prefill path holds an artifact for this ID."""
+    return request_id in _EXTRACTED
+
+
 def discard_capture(request_id: str) -> None:
-    """Drop request-scoped marker and artifact state."""
+    """Drop a dense marker or artifact, or release an unclaimed zero-copy pin."""
     _REQUESTED.discard(request_id)
     _EXTRACTED.pop(request_id, None)
+    engine = find_capture(request_id)
+    if engine is not None:
+        engine.discard(request_id)
 
 
 _lazy_connector: Any = None
@@ -147,13 +167,23 @@ def validate_capture_config(config: Any) -> None:
         raise ValueError("vLLM capture requires tensor and pipeline parallel sizes of one")
     if getattr(getattr(config, "model_config", None), "quantization", None) is not None:
         raise ValueError("vLLM capture requires unquantized weights")
-    if config.cache_config.enable_prefix_caching:
-        raise ValueError("vLLM capture requires enable_prefix_caching=False")
+    if config.cache_config.enable_prefix_caching and not prefix_caching_allowed(config):
+        raise ValueError(
+            "vLLM capture requires enable_prefix_caching=False, or vLLM 0.11.1 with "
+            "rclc.vllm.engine_args(prefix_caching=True) for zero-copy capture only"
+        )
     if "fp8" in str(config.cache_config.cache_dtype):
         raise ValueError(
             "vLLM capture needs unquantized KV pages; use cache_dtype='auto', got "
             f"{config.cache_config.cache_dtype!r}"
         )
+
+
+def prefix_caching_allowed(config: Any) -> bool:
+    """Allow shared prefix blocks only for opted-in zero-copy capture on vLLM 0.11.1."""
+    transfer = getattr(config, "kv_transfer_config", None)
+    extra = cast(dict[str, Any], getattr(transfer, "kv_connector_extra_config", None) or {})
+    return bool(extra.get("prefix_caching", False)) and version("vllm") == "0.11.1"
 
 
 def _prompt_length(request: Any) -> int:
@@ -199,8 +229,10 @@ def _update_cached_requests(planner: _Planner, scheduler_output: Any) -> None:
             planner.extend(request_id, entry)
 
 
-def _scheduled_specs(planner: _Planner, scheduler_output: Any) -> list[ExtractSpec]:
-    """Return prompt-complete extraction specs for this scheduler step."""
+def _scheduled_specs(planner: _Planner, scheduler_output: Any, dense: bool) -> list[ExtractSpec]:
+    """Return prompt-complete dense extraction specs; prefix-cached engines use zero-copy only."""
+    if not dense:
+        return []
     _start_scheduled_requests(planner, scheduler_output)
     _update_cached_requests(planner, scheduler_output)
     progress = {
@@ -242,6 +274,27 @@ class _NoLoadHooks:
         return None
 
 
+class _FinishHooks:
+    """Finish and release hooks: drop dense planning and pin marked zero-copy requests."""
+
+    _planner: _Planner
+    _captures: EngineCaptures
+
+    def request_finished(self, request: Any, block_ids: Any) -> tuple[bool, Any]:
+        return self.request_finished_all_groups(request, (block_ids,))
+
+    def request_finished_all_groups(
+        self, request: Any, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, Any]:
+        request_id = str(request.request_id)
+        self._planner.discard(request_id)
+        _REQUESTED.discard(request_id)
+        return pin_finished(self._captures, request, block_ids)
+
+    def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, None]:
+        return self._captures.sending(finished_req_ids), None
+
+
 def _build_connector() -> Any:
     """Build the external vLLM connector only when its factory requests it."""
     base_module = importlib.import_module("vllm.distributed.kv_transfer.kv_connector.v1.base")
@@ -255,7 +308,7 @@ def _build_connector() -> Any:
             super().__init__()  # pyright: ignore[reportUnknownMemberType]
             self.specs = specs
 
-    class RCCCaptureConnector(_NoLoadHooks, base, supports_hma):
+    class RCCCaptureConnector(_NoLoadHooks, _FinishHooks, base, supports_hma):
         """Read-only extractor for one in-process TP=1 Qwen3 engine."""
 
         def __init__(self, vllm_config: Any, role: Any, kv_cache_config: Any) -> None:
@@ -266,25 +319,17 @@ def _build_connector() -> Any:
             if bool(getattr(envs, "VLLM_ENABLE_V1_MULTIPROCESSING", True)):
                 raise RuntimeError("Qwen3 capture requires VLLM_ENABLE_V1_MULTIPROCESSING=0")
             validate_capture_config(vllm_config)
+            self._dense = not vllm_config.cache_config.enable_prefix_caching
+            self._captures = engine_captures(engine_key(vllm_config))
             self._planner = _Planner()
             self._layers: tuple[LayerPages, ...] = ()
 
         def build_connector_meta(self, scheduler_output: Any) -> Any:
-            return Metadata(_scheduled_specs(self._planner, scheduler_output))
-
-        def request_finished(self, request: Any, block_ids: Any) -> tuple[bool, Any]:
-            request_id = str(request.request_id)
-            self._planner.discard(request_id)
-            _REQUESTED.discard(request_id)
-            return False, None
-
-        def request_finished_all_groups(
-            self, request: Any, block_ids: tuple[list[int], ...]
-        ) -> tuple[bool, Any]:
-            return self.request_finished(request, block_ids)
+            return Metadata(_scheduled_specs(self._planner, scheduler_output, self._dense))
 
         def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
             self._layers = read_layer_pages(kv_caches, self._config)
+            self._captures.pages = self._layers
 
         def wait_for_save(self) -> None:
             _save_extractions(self._get_connector_metadata(), self._layers)
@@ -295,6 +340,8 @@ def _build_connector() -> Any:
 __all__ = (
     "discard_capture",
     "get_capture",
+    "has_dense_capture",
+    "prefix_caching_allowed",
     "request_capture",
     "require_runtime",
     "validate_capture_config",

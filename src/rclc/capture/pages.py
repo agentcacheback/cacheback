@@ -179,13 +179,15 @@ def _gather_layer(
     return keys, values
 
 
-def extract_dense_kv(layers: Sequence[LayerPages], spec: ExtractSpec) -> DenseKV:
-    """Gather one request's dense pages into device-resident HF-shaped layer records."""
+def block_index(layers: Sequence[LayerPages], spec: ExtractSpec) -> torch.Tensor:
+    """Validate the prompt's leading block ids against every pool and return them on device."""
     length = spec.num_prompt_tokens
+    if not layers:
+        raise RuntimeError("Qwen3 capture has no registered vLLM pages")
     first = layers[0]
     end_block = (length + first.block_size - 1) // first.block_size
     chosen = spec.block_ids[:end_block]
-    if len(chosen) < end_block:
+    if length < 1 or len(chosen) < end_block:
         raise RuntimeError(
             f"block table has {len(spec.block_ids)} entries, needs {end_block} for {length} tokens"
         )
@@ -195,7 +197,28 @@ def extract_dense_kv(layers: Sequence[LayerPages], spec: ExtractSpec) -> DenseKV
         capacity = layer.pages.shape[1] if layer.pages.ndim == 5 else layer.pages.shape[0]
         if max(chosen) >= capacity:
             raise RuntimeError(f"{layer.layer_name}: retained block id is outside the page pool")
-    index = torch.tensor(chosen, dtype=torch.long, device=first.pages.device)
+    return torch.tensor(chosen, dtype=torch.long, device=first.pages.device)
+
+
+def gather_half(layer: LayerPages, index: torch.Tensor, length: int, half: int) -> torch.Tensor:
+    """Gather only keys (half 0) or values (half 1) of one layer as ``[1, heads, length, dim]``.
+
+    Pages are reordered to ``[heads, blocks, block_size, dim]`` as a view, so the single
+    ``index_select`` is the only copy, for both the FlashAttention and packed layouts.
+    """
+    dim = layer.head_dim
+    if layer.pages.ndim == 5:
+        source = layer.pages[half].permute(2, 0, 1, 3)
+    else:
+        source = layer.pages[..., half * dim : (half + 1) * dim].transpose(0, 1)
+    rows = source.index_select(1, index)
+    return rows.reshape(layer.kv_heads, -1, dim)[:, :length].unsqueeze(0)
+
+
+def extract_dense_kv(layers: Sequence[LayerPages], spec: ExtractSpec) -> DenseKV:
+    """Gather one request's dense pages into device-resident HF-shaped layer records."""
+    length = spec.num_prompt_tokens
+    index = block_index(layers, spec)
     records = tuple(LayerKV(*_gather_layer(layer, index, length)) for layer in layers)
     finite = [torch.isfinite(t).all() for record in records for t in (record.keys, record.values)]
     if not bool(torch.stack(finite).all()):
@@ -208,6 +231,8 @@ __all__ = (
     "ExtractSpec",
     "LayerKV",
     "LayerPages",
+    "block_index",
     "extract_dense_kv",
+    "gather_half",
     "read_layer_pages",
 )

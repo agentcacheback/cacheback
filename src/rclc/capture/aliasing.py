@@ -76,6 +76,10 @@ def hf_view_model(named: Mapping[str, torch.Tensor], config: Any) -> Any:
     with torch.device("meta"):
         model: Any = Qwen3ForCausalLM(config)
     model.load_state_dict(views, assign=True, strict=True)
+    for layer_index, layer in enumerate(model.model.layers):
+        base = f"model.layers.{layer_index}"
+        layer.self_attn._rclc_qkv_weight = named[f"{base}.self_attn.qkv_proj.weight"].detach()
+        layer.mlp._rclc_gate_up_weight = named[f"{base}.mlp.gate_up_proj.weight"].detach()
     _materialize_rotary(model, device)
     model.requires_grad_(False)
     for name, buffer in model.named_buffers():

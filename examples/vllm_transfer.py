@@ -1,21 +1,35 @@
-"""Hand off between two existing agents using vLLM 0.11.1 on one CUDA GPU."""
+"""Hand off between two existing agents using vLLM 0.11.1 on one CUDA GPU.
+
+The sender's own request is captured in place (zero-copy), which is not yet GPU-validated;
+see docs/development.md. Set ZERO_COPY = False for the validated one-token prefill capture.
+"""
 
 import asyncio
-import os
 from typing import Any
 
 import rclc
 
+ZERO_COPY = True
+NOTES = "Cedar is owned by Maya Chen and launches October 12. " * 8
+
+
+def sender_state(llm: Any) -> Any:
+    """Serve the sender's normal request and keep its prompt KV in place, with no re-prefill."""
+    params = rclc.vllm.capture_params(max_tokens=64, temperature=0)
+    (output,) = llm.generate([NOTES], params, use_tqdm=False)
+    print("sender replied:", output.outputs[0].text)
+    return rclc.vllm.sender(llm, output)
+
 
 async def handoff(llm: Any) -> str:
     """Transfer notes, generate natively and record the receiver's continuation."""
-    sender = rclc.bind(
-        llm,
-        backend="vllm",
-        prompt="Cedar is owned by Maya Chen and launches October 12. " * 8,
-    )
+    if ZERO_COPY:
+        sender = sender_state(llm)
+    else:
+        sender = rclc.bind(llm, backend="vllm", prompt=NOTES)
     receiver = rclc.bind(llm, backend="vllm", max_new_tokens=64)
     await rclc.transfer(sender, receiver, "Who owns Cedar?")
+    rclc.vllm.release(sender)
     inputs = receiver.pop()
     inputs["sampling_params"].temperature = 0
     output = llm.generate(**inputs)
@@ -25,23 +39,10 @@ async def handoff(llm: Any) -> str:
 
 def main() -> None:
     """Create the caller-owned engine with capture enabled, then run the handoff."""
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
+    setup = rclc.vllm.engine_args(gpu_memory_utilization=0.45)
     from vllm import LLM
 
-    llm = LLM(
-        model="Qwen/Qwen3-0.6B",
-        tensor_parallel_size=1,
-        enable_prefix_caching=False,
-        enforce_eager=True,
-        enable_prompt_embeds=True,
-        gpu_memory_utilization=0.45,
-        kv_transfer_config={
-            "kv_connector": "RCCCaptureConnector",
-            "kv_connector_module_path": "rclc.capture.connector",
-            "kv_role": "kv_both",
-        },
-    )
+    llm = LLM("Qwen/Qwen3-0.6B", **setup)
     print(asyncio.run(handoff(llm)))
 
 

@@ -1,8 +1,12 @@
-"""Real Qwen sender capture, broadcast handoff and vLLM receiver continuation."""
+"""Real Qwen sender capture, broadcast handoff and vLLM receiver continuation.
+
+Includes zero-copy PagedKV capture checks (`_check_zero_copy`); see docs/development.md for the
+A100 validation record and open `--prefix-caching` tolerance item.
+"""
 
 import argparse
 import asyncio
-import os
+import threading
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +18,174 @@ from rclc import Delivery, SenderState, bind, latent_mass, transfer
 from rclc._cache import cache_kv
 from rclc.capture.connector import require_runtime
 from rclc.reasoning import ReasoningContext
-from rclc.vllm import discard_capture, request_capture, sender_from_vllm
+from rclc.selectors import cacheback
+from rclc.vllm import (
+    capture_params,
+    discard_capture,
+    engine_args,
+    release,
+    request_capture,
+    sender,
+    sender_from_vllm,
+)
+
+KV = list[tuple[torch.Tensor, torch.Tensor]]
+
+
+def _greedy(tokens: int) -> Any:
+    from vllm import SamplingParams
+
+    return SamplingParams(max_tokens=tokens, temperature=0, ignore_eos=True)
+
+
+def _free_blocks(llm: Any) -> int:
+    """Read the in-process scheduler's free KV block count."""
+    scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+    return scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+
+
+def _marked(llm: Any, prompts: list[Any]) -> list[Any]:
+    """Generate ordinary greedy requests, each marked for zero-copy capture."""
+    params = [capture_params(_greedy(4)) for _ in prompts]
+    outputs = llm.generate(prompts, params, use_tqdm=False)
+    assert all(out.kv_transfer_params["rclc_pinned"] for out in outputs), "capture not pinned"
+    return outputs
+
+
+def _snapshot(state: SenderState) -> KV:
+    return [(k.clone(), v.clone()) for k, v in cache_kv(state.past_key_values)]
+
+
+def _compare(actual: KV, expected: KV, exact: bool) -> None:
+    for pair, reference in zip(actual, expected, strict=True):
+        for a, b in zip(pair, reference, strict=True):
+            if exact:
+                assert torch.equal(a, b), "paged KV differs from the dense capture"
+            else:
+                torch.testing.assert_close(a, b, rtol=1.6e-2, atol=1e-2)
+
+
+def _check_release(llm: Any, ids: list[int], allow_unstable: bool) -> None:
+    """Pinned blocks stay out of the pool until release, then return after one step."""
+    probe = [{"prompt_token_ids": ids[:8]}]
+    llm.generate(probe, _greedy(1), use_tqdm=False)
+    baseline = _free_blocks(llm)
+    for cycle in range(3):
+        (output,) = _marked(llm, [{"prompt_token_ids": ids}])
+        assert _free_blocks(llm) < baseline, "a finished marked request must keep its blocks"
+        state = sender(llm, output, allow_unstable=allow_unstable)
+        if cycle == 2:
+            del state
+        else:
+            release(state)
+        llm.generate(probe, _greedy(1), use_tqdm=False)
+        assert _free_blocks(llm) == baseline, f"cycle {cycle} leaked pinned blocks"
+
+
+async def _check_concurrent(llm: Any, state: SenderState, request: torch.Tensor) -> None:
+    """Select and transfer while another thread serves generation; nothing changes."""
+    prompts = [{"prompt_token_ids": list(range(100, 400))}] * 4
+    alone = [o.outputs[0].token_ids for o in llm.generate(prompts, _greedy(32), use_tqdm=False)]
+    before = _snapshot(state)
+    served: list[Any] = []
+    errors: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            served.extend(llm.generate(prompts, _greedy(32), use_tqdm=False))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+    inbox: list[Delivery] = []
+    for _ in range(4):
+        await transfer(state, inbox.append, request, ratio=4)
+    worker.join()
+    if errors:
+        raise errors[0]
+    assert [o.outputs[0].token_ids for o in served] == alone, "concurrent serving changed"
+    _compare(cache_kv(state.past_key_values), before, True)
+
+
+def _check_capture_guards(llm: Any, ids: list[int]) -> None:
+    """Check plugin registration, duplicate IDs, n=2 rejection and discard_capture."""
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    registry = getattr(KVConnectorFactory, "_registry", {})
+    assert "RCCCaptureConnector" in registry, "vllm.general_plugins did not register connector"
+    try:
+        capture_params(n=2)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("capture_params(n=2) must fail")
+    probe = [{"prompt_token_ids": ids[:8]}]
+    llm.generate(probe, _greedy(1), use_tqdm=False)
+    baseline = _free_blocks(llm)
+    dup = capture_params(_greedy(2), capture_id="rclc-dup-check")
+    outs = llm.generate(
+        [{"prompt_token_ids": ids[:32]}, {"prompt_token_ids": ids[:24]}],
+        [dup, dup.clone()],
+        use_tqdm=False,
+    )
+    assert outs[1].kv_transfer_params["rclc_pinned"] is False
+    discard_capture("rclc-dup-check")
+    (unclaimed,) = _marked(llm, [{"prompt_token_ids": ids[:32]}])
+    assert _free_blocks(llm) < baseline
+    discard_capture(unclaimed.kv_transfer_params["rclc_capture"])
+    llm.generate(probe, _greedy(1), use_tqdm=False)
+    assert _free_blocks(llm) == baseline, "discard_capture leaked pinned blocks"
+
+
+async def _check_dense_parity(
+    llm: Any, prompt: list[int], senders: list[SenderState], snapshot: KV, unstable: bool
+) -> None:
+    """Embeds capture, concurrency and block release, run once on the dense engine."""
+    weight = senders[0].model.get_input_embeddings().weight
+    with torch.inference_mode():
+        rows = torch.nn.functional.embedding(torch.tensor(prompt, device=weight.device), weight)
+    (embedded,) = _marked(llm, [{"prompt_embeds": rows.cpu()}])
+    state = sender(llm, embedded, torch.tensor(prompt), input_embeds=rows, allow_unstable=unstable)
+    _compare(cache_kv(state.past_key_values), snapshot, False)
+    release(state)
+    await _check_concurrent(llm, senders[0], torch.tensor([prompt[:4]]))
+    _check_release(llm, prompt, unstable)
+    _check_capture_guards(llm, prompt)
+
+
+async def _check_zero_copy(
+    llm: Any,
+    prompts: list[list[int]],
+    requests: list[str],
+    sampling: Any,
+    *,
+    reference: list[KV] | None = None,
+    dense: list[SenderState] | None = None,
+    allow_unstable: bool = False,
+) -> tuple[list[list[int]], list[KV]]:
+    """Capture marked user requests in place and check them against dense capture.
+
+    Each prompt runs alone, like the one-token capture, so chunked prefill schedules match.
+    """
+    outputs = [_marked(llm, [{"prompt_token_ids": ids}])[0] for ids in prompts]
+    senders = [sender(llm, out, allow_unstable=allow_unstable) for out in outputs]
+    snapshots = [_snapshot(state) for state in senders]
+    for index, state in enumerate(senders):
+        if reference is not None:
+            _compare(snapshots[index], reference[index], dense is not None)
+        request = state.request_ids(requests[index])
+        for budget in (len(state.input_embeds) // 4, len(state.input_embeds) // 2):
+            found = [cacheback(state, request, budget, backend=b) for b in ("fast", "reference")]
+            assert found[0] == found[1], "fast and reference selections differ on paged KV"
+            if dense is not None:
+                assert found[0] == cacheback(dense[index], request, budget), "paged != dense"
+    if dense is not None:
+        await _check_dense_parity(llm, prompts[0], senders, snapshots[0], allow_unstable)
+    tokens = await _check_latents(llm, sampling, senders, requests)
+    for state in senders:
+        release(state)
+    return tokens, snapshots
 
 
 async def _latent_prompts(
@@ -149,41 +320,48 @@ async def _check_bind(llm: Any, ids: torch.Tensor, *, allow_unstable: bool = Fal
     return restored.sender_state()
 
 
+async def _prefix_cached(llm: Any, prompts: list[list[int]], requests: list[str]) -> list[Any]:
+    """Zero-copy capture only: a second capture reuses the first one's cached prefix blocks."""
+    first, snapshots = await _check_zero_copy(llm, prompts, requests, _greedy(4))
+    outputs = _marked(llm, [{"prompt_token_ids": ids} for ids in prompts])
+    assert all((out.num_cached_tokens or 0) > 0 for out in outputs), "prefix cache was not hit"
+    for output in outputs:
+        discard_capture(output.kv_transfer_params["rclc_capture"])
+    second, _ = await _check_zero_copy(llm, prompts, requests, _greedy(4), reference=snapshots)
+    return first + second
+
+
 async def run(
-    *, allow_unstable: bool = False, model: str = "Qwen/Qwen3-0.6B", revision: str = "main"
+    *,
+    allow_unstable: bool = False,
+    model: str = "Qwen/Qwen3-0.6B",
+    revision: str = "main",
+    prefix_caching: bool = False,
 ) -> list[list[int]]:
     """Check native-token parity and every latent handoff mode in one engine session."""
     pin = require_runtime(allow_unstable)
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
+    setup = engine_args(allow_unstable=allow_unstable, prefix_caching=prefix_caching)
     from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=model,
         revision=revision,
-        tensor_parallel_size=1,
         dtype="bfloat16",
-        enable_prefix_caching=False,
-        enforce_eager=True,
-        enable_prompt_embeds=True,
         enable_chunked_prefill=True,
         max_num_batched_tokens=64,
         max_model_len=2048,
         gpu_memory_utilization=0.45,
         max_num_seqs=4,
-        kv_transfer_config={
-            "kv_connector": "RCCCaptureConnector",
-            "kv_role": "kv_both",
-            "kv_connector_module_path": "rclc.capture.connector",
-            "kv_connector_extra_config": {"allow_unstable": allow_unstable},
-        },
-        **({"attention_backend": "FLASH_ATTN"} if pin == "0.26.0" else {}),
+        **setup,
     )
     tokenizer = llm.get_tokenizer()
     documents = [
         "Cedar is owned by Maya Chen and launches October 12. " * 12,
         "Birch is owned by Luis Ortega and launches November 8. " * 12,
     ]
+    questions = ["Who owns Cedar?", "When does Birch launch?"]
+    if prefix_caching:
+        return await _prefix_cached(llm, [tokenizer.encode(d) for d in documents], questions)
     senders = []
     for index, document in enumerate(documents):
         ids = tokenizer.encode(document)
@@ -249,9 +427,18 @@ async def run(
     await _check_bind(
         llm, torch.tensor(tokenizer.encode(documents[0])), allow_unstable=allow_unstable
     )
-    return actual + await _check_latents(
-        llm, sampling, senders, ["Who owns Cedar?", "When does Birch launch?"]
+    latents = await _check_latents(llm, sampling, senders, questions)
+    zero_copy, _ = await _check_zero_copy(
+        llm,
+        [tokenizer.encode(document) for document in documents],
+        questions,
+        sampling,
+        reference=[_snapshot(state) for state in senders],
+        dense=senders,
+        allow_unstable=allow_unstable,
     )
+    assert zero_copy == latents, "zero-copy and dense senders continue differently"
+    return actual + latents
 
 
 if __name__ == "__main__":
@@ -259,8 +446,14 @@ if __name__ == "__main__":
     parser.add_argument("--allow-unstable", action="store_true")
     parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--revision", default="main")
+    parser.add_argument("--prefix-caching", action="store_true")
     options = parser.parse_args()
     outputs = asyncio.run(
-        run(allow_unstable=options.allow_unstable, model=options.model, revision=options.revision)
+        run(
+            allow_unstable=options.allow_unstable,
+            model=options.model,
+            revision=options.revision,
+            prefix_caching=options.prefix_caching,
+        )
     )
     print(f"{len(outputs)} receiver continuations passed.")

@@ -1,4 +1,9 @@
-"""Bind the paper's resident vLLM prefill, shared-weight selection and input-row handoff."""
+"""Bind resident vLLM weights and captured prompt KV for shared-weight selection and handoff.
+
+Zero-copy capture marks the caller's own request with :func:`capture_params` and reads its
+pinned pages in place through :func:`sender`. The original path, :func:`prefill_state`, steps
+the engine itself with a one-token request and copies the prompt KV densely.
+"""
 
 from __future__ import annotations
 
@@ -6,29 +11,61 @@ import copy
 import importlib
 import time
 import uuid
+import weakref
+from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
 
 from rclc.capture.aliasing import hf_view_model
 from rclc.capture.connector import discard_capture as discard_capture
-from rclc.capture.connector import get_capture, require_runtime, validate_capture_config
+from rclc.capture.connector import (
+    get_capture,
+    has_dense_capture,
+    require_runtime,
+    validate_capture_config,
+)
 from rclc.capture.connector import request_capture as request_capture
+from rclc.capture.paged import PagedKV
+from rclc.capture.pages import ExtractSpec, block_index
+from rclc.capture.pinned import engine_captures, engine_key, find_capture
+from rclc.capture.setup import capture_id as capture_id
+from rclc.capture.setup import capture_params as capture_params
+from rclc.capture.setup import engine_args as engine_args
 from rclc.transport import SenderState
 
 
 def require_idle(llm: Any) -> None:
-    """Keep shared-weight HF work outside the engine's active scheduling loop."""
+    """Refuse to step the engine from rclc while the caller's loop has requests in flight."""
     if llm.llm_engine.has_unfinished_requests():
         raise RuntimeError(
-            "keep the vLLM engine idle while binding, transferring or updating state"
+            "the one-token prefill capture steps the vLLM engine; keep it idle, "
+            "or capture your own request with rclc.vllm.capture_params"
         )
+
+
+def require_prefill_capture(llm: Any) -> None:
+    """Allow the one-token prefill capture only on an idle engine without prefix caching."""
+    require_idle(llm)
+    if llm.llm_engine.vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError(
+            "the one-token prefill capture needs enable_prefix_caching=False; "
+            "capture your own request with rclc.vllm.capture_params instead"
+        )
+
+
+_MODEL_VIEWS: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
 
 def model_from_vllm(llm: Any, *, allow_unstable: bool = False) -> Any:
     """Expose the resident dense Qwen3 weights without loading a second checkpoint."""
     require_runtime(allow_unstable)
-    require_idle(llm)
+    try:
+        cached = _MODEL_VIEWS.get(llm)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
     engine = llm.llm_engine
     config = copy.deepcopy(engine.vllm_config.model_config.hf_config)
     if config.model_type != "qwen3":
@@ -41,7 +78,12 @@ def model_from_vllm(llm: Any, *, allow_unstable: bool = False) -> Any:
     if runner is None:
         raise RuntimeError("sender capture needs the in-process engine with multiprocessing=0")
     config._attn_implementation = "sdpa"
-    return hf_view_model(dict(runner.model.named_parameters()), config)
+    view = hf_view_model(dict(runner.model.named_parameters()), config)
+    try:
+        _MODEL_VIEWS[llm] = view
+    except TypeError:
+        pass
+    return view
 
 
 def _check_prompt(model: Any, token_ids: torch.Tensor, input_embeds: torch.Tensor | None) -> None:
@@ -57,6 +99,39 @@ def _check_prompt(model: Any, token_ids: torch.Tensor, input_embeds: torch.Tenso
         raise ValueError("input_embeds must hold one [hidden] row per token ID")
 
 
+def _paged_cache(
+    model: Any, capture: str, length: int, engine: str | None, *, check_finite: bool = False
+) -> PagedKV:
+    """Claim a pinned capture as a lazy view; a failed check releases it to the engine."""
+    captures = find_capture(capture) if engine is None else engine_captures(engine)
+    if captures is None:
+        raise RuntimeError(
+            f"capture {capture!r} has no dense artifact and no pinned blocks: its one-token "
+            "prefill capture produced nothing, or its marked request has not finished"
+        )
+    pin = captures.claim(capture)
+    try:
+        if pin.num_prompt_tokens != length:
+            raise ValueError("captured prompt length differs from the sender token IDs")
+        if len(captures.pages) != model.config.num_hidden_layers:
+            raise ValueError("captured layer count differs from the sender")
+        index = block_index(captures.pages, ExtractSpec(capture, length, pin.block_ids))
+        return PagedKV(
+            captures.pages, index, length, lambda: captures.release(pin), check=check_finite
+        )
+    except BaseException:
+        captures.release(pin)
+        raise
+
+
+def _rows(model: Any, token_ids: torch.Tensor, input_embeds: torch.Tensor | None) -> Any:
+    """Return the exact input rows behind a captured prompt."""
+    if input_embeds is not None:
+        return input_embeds
+    embeddings = model.get_input_embeddings()
+    return embeddings(token_ids.to(embeddings.weight.device))
+
+
 def state_from_capture(
     model: Any,
     tokenizer: Any,
@@ -65,11 +140,43 @@ def state_from_capture(
     *,
     inherited_positions: int = 0,
     input_embeds: torch.Tensor | None = None,
+    engine: str | None = None,
+    check_finite: bool = False,
 ) -> SenderState:
-    """Consume a validated captured prompt using an existing shared-weight model view."""
+    """Consume a dense artifact, or claim a zero-copy pin, as sender state on a model view."""
+    _check_prompt(model, token_ids, input_embeds)
+    if not has_dense_capture(request_id):
+        past = _paged_cache(model, request_id, token_ids.numel(), engine, check_finite=check_finite)
+        with torch.inference_mode():
+            rows = _rows(model, token_ids, input_embeds)
+        state = SenderState(
+            model,
+            past,
+            rows,
+            tokenizer=tokenizer,
+            token_ids=token_ids,
+            inherited_positions=inherited_positions,
+        )
+        try:
+            state.validate()
+        except BaseException:
+            past.release()
+            raise
+        return state
+    return _dense_state(model, tokenizer, request_id, token_ids, inherited_positions, input_embeds)
+
+
+def _dense_state(
+    model: Any,
+    tokenizer: Any,
+    request_id: str,
+    token_ids: torch.Tensor,
+    inherited_positions: int,
+    input_embeds: torch.Tensor | None,
+) -> SenderState:
+    """Consume the one-token prefill path's dense artifact."""
     from transformers import DynamicCache
 
-    _check_prompt(model, token_ids, input_embeds)
     artifact = get_capture(request_id)
     if (
         artifact.logical_length != token_ids.numel()
@@ -80,11 +187,7 @@ def state_from_capture(
     for index, record in enumerate(artifact.layers):
         past.update(record.keys, record.values, index)
     with torch.inference_mode():
-        rows = input_embeds
-        if rows is None:
-            rows = model.get_input_embeddings()(
-                token_ids.to(model.get_input_embeddings().weight.device)
-            )
+        rows = _rows(model, token_ids, input_embeds)
     state = SenderState(
         model,
         past,
@@ -111,6 +214,55 @@ def sender_from_vllm(
     return state_from_capture(
         model, llm.get_tokenizer(), request_id, token_ids, inherited_positions=inherited_positions
     )
+
+
+def _prompt_ids(capture: Any, token_ids: torch.Tensor | Sequence[int] | None) -> torch.Tensor:
+    """Use caller IDs, else the finished RequestOutput's prompt IDs."""
+    ids = getattr(capture, "prompt_token_ids", None) if token_ids is None else token_ids
+    if ids is None:
+        raise ValueError("pass token_ids for a prompt_embeds request; -1 marks continuous rows")
+    if isinstance(ids, torch.Tensor):
+        return ids
+    return torch.tensor(list(ids), dtype=torch.long)
+
+
+def sender(
+    llm: Any,
+    capture: Any,
+    token_ids: torch.Tensor | Sequence[int] | None = None,
+    *,
+    input_embeds: torch.Tensor | None = None,
+    inherited_positions: int = 0,
+    allow_unstable: bool = False,
+    check_finite: bool = False,
+) -> SenderState:
+    """Read a finished marked request's prompt KV in place as sender state, with no prefill.
+
+    ``capture`` is that request's ``RequestOutput`` or capture ID. The engine may keep
+    serving other requests. The state's cache pins the prompt's blocks until
+    :func:`release` or garbage collection; ``copy.deepcopy`` of it is a dense cache.
+    """
+    marker = capture_id(capture)
+    ids = _prompt_ids(capture, token_ids)
+    validate_binding_config(llm)
+    model = model_from_vllm(llm, allow_unstable=allow_unstable)
+    return state_from_capture(
+        model,
+        llm.get_tokenizer(),
+        marker,
+        ids,
+        input_embeds=input_embeds,
+        inherited_positions=inherited_positions,
+        engine=engine_key(llm.llm_engine.vllm_config),
+        check_finite=check_finite,
+    )
+
+
+def release(state: Any) -> None:
+    """Return a zero-copy sender's pinned blocks to vLLM; dense states are unaffected."""
+    past = getattr(state, "past_key_values", state)
+    if isinstance(past, PagedKV):
+        past.release()
 
 
 def validate_binding_config(llm: Any) -> Any:
@@ -185,7 +337,7 @@ def prefill_state(
     """Run the paper's one-token capture request; only prompt rows enter sender state."""
     sampling_params = importlib.import_module("vllm").SamplingParams
 
-    require_idle(llm)
+    require_prefill_capture(llm)
     _check_prompt(model, token_ids, input_embeds)
     if token_ids.numel() + 1 > llm.llm_engine.vllm_config.model_config.max_model_len:
         raise ValueError("sender prompt needs space for the vLLM capture request's one token")
