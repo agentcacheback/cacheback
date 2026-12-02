@@ -77,6 +77,7 @@ src/rclc/
 |-- diagnostics.py        # Setup checks behind `rclc.check`
 |-- hf.py                 # Hugging Face bindings and Agent
 |-- vllm.py               # Existing-agent state adapter
+|-- ops.py                # Engine-agnostic support folds, scoring and span selection
 |-- _async.py             # Cancellation-safe worker calls
 |-- _cache.py             # Cache copying and decoder access
 |-- selectors/
@@ -87,6 +88,13 @@ src/rclc/
 |   |-- fixed_spans.py    # Span schedule and shared protection rules
 |   |-- _capture.py       # Private attention capture over a cache copy
 |   `-- _support.py       # Request attention statistics for CacheBack and QSnap
+|-- fast/                 # Lock-free CacheBack fast path (default for dense Qwen3)
+|   |-- runner.py         # Request forward over the read-only sender cache
+|   |-- fold.py           # Per-request support statistics, layer by layer
+|   |-- triton_fold.py    # Opt-in fused Triton fold, dense and paged (unvalidated on GPU)
+|   |-- paged.py          # Key views over the two vLLM page layouts
+|   |-- spans.py          # Device span selection without host syncs
+|   `-- select.py         # cacheback_many and backend support checks
 `-- capture/              # vLLM pages, connector and weight views
 ```
 
@@ -107,6 +115,77 @@ computed in float32; positions with both energies zero receive a neutral
 correction of one. The public adapter supports dense Qwen3. Other model families
 remain in the replication snapshot. The capture keeps the arithmetic of the
 validated implementation, so CacheBack scores are bit-identical to it.
+
+## Fast path
+
+`cacheback` takes `backend="auto"` (default), `"fast"` or `"reference"`. Auto uses the fast
+path for dense Qwen3 senders and the reference capture otherwise; `"fast"` raises for other
+models. The fast path runs the request through the sender's decoder layers with the same
+Transformers operations, but reads the sender cache in place: it never deep-copies the cache,
+never swaps the process-wide attention implementation and takes no lock. Span selection runs on
+the sender device with static shapes and returns an int64 tensor.
+
+The fast path is position-exact against the reference: on 132 real Qwen3-0.6B and Qwen3-4B
+cache cases (bfloat16 and float32, including latent tails), it selects identical positions in
+all 132 cases on both CPU and A100 CUDA. The reference keeps its bit-identical claim.
+
+`rclc.fast.select.cacheback_many(sender, requests, budgets)` selects several requests for one
+sender. Its `shared_forward=True` option is experimental: it batches all requests into one
+forward, which is position-exact in float32 but not in bfloat16, because rounding depends on the
+batch shape.
+
+## Kernels and ops
+
+`rclc.ops.support_scores(model, past, request_ids)` scores every cached position of a dense Qwen3
+sender against one request. `past` may be any cache-shaped object, such as a Transformers cache
+or the zero-copy `PagedKV` view over pinned vLLM pages; it is read one layer at a time and never
+written or copied. Engines that hold their own rotated queries and keys, such as SGLang,
+TensorRT-LLM or a custom server, can call the per-layer arithmetic directly:
+
+```python
+from rclc import ops
+
+scores = ops.support_scores(model, past, request_ids)
+
+votes, energy, row_energy = ops.support_fold_layer(query, keys, memory, scaling)
+paged = ops.paged_support_fold_layer(
+    query, key_pages, block_table, memory, request_keys, scaling, layout="packed"
+)
+scores = ops.support_score(votes_total / (heads * rows), energy_total, row_energy_total)
+positions = ops.select_spans(scores, budget, span_size=16, latent_steps=0)
+```
+
+`query` is `[1, H, R, D]` and `keys` is `[1, KV, M + R, D]`: the `M` memory keys, then the
+request's own keys, which the request rows see causally. Sum the three statistics over scored
+layers before `support_score`, as `rclc.fast.fold.Moments` does. The paged fold reads memory keys
+through a block table from `layout="legacy"` pages, `[2, blocks, block_size, kv_heads, head_dim]`,
+or `layout="packed"` pages, `[blocks, kv_heads, block_size, 2 * head_dim]`, and takes the request
+keys densely. `torch_paged_support_fold_layer` gathers the pages and runs the torch fold.
+
+| Backend | Implementation | Status |
+| --- | --- | --- |
+| `"auto"` (default) | torch on every device, CUDA included | 0/132 mismatches on A100 |
+| `"torch"` | `rclc.fast.fold.fold_layer` | Position-exact on CPU and A100 |
+| `"triton"` | `rclc.fast.triton_fold`, dense and paged | Opt-in; 0/132 on A100 with `RCLC_SPLIT_KV=0` |
+
+`SupportFold(backend=...)` takes the same names, and `RCLC_FOLD_BACKEND=triton` makes `"auto"`
+choose Triton, which also switches `cacheback`'s fast path. Install Triton with the Linux-only
+`kernels` extra, `pip install "rclc[kernels]"`; macOS has no Triton wheels.
+
+The Triton fold never materializes `[H, R, M]` weights. Pass one (Split-K over memory and causal
+request keys) stores each query row's softmax max and normalizer, and is skipped when Split-KV
+attention supplies exact LSE directly (`RCLC_SPLIT_KV=1`). Pass two runs per KV head and memory
+tile of 122 positions with a three-position halo, recomputes the logits, and reduces votes, row
+sums and pooled row energy in registers; a torch epilogue sums the KV partials and computes energy.
+Bfloat16 logits are rounded to nearest even after the dot and after scaling, fp32 dots use IEEE
+precision, and FP fusion is off. On A100 CUDA, `RCLC_FOLD_BACKEND=triton RCLC_SPLIT_KV=0` passes
+0/132 mismatches against the live reference (`max_abs = 2e-6`). Enabling `RCLC_SPLIT_KV=1` reads
+dense and paged caches in place without copying, matching fp32 with 0 mismatches and swapping one
+boundary span on 16/132 bfloat16 cases (matching GPU vs CPU `reference_drift` of 16/132).
+
+On CPU the Triton fold runs in Triton's interpreter when `TRITON_INTERPRET=1` is set before
+starting Python. See [development.md](development.md#gpu-validation) for the full A100 validation
+summary and opt-in CUDA flags (`RCLC_SPLIT_KV`, `RCLC_COMPILE`, `RCLC_FAST_BATCH`).
 
 ## Span width and budget
 

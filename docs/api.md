@@ -17,15 +17,23 @@ including async callbacks, and requires a thread without a running event loop.
 
 ## Concurrency
 
-- Model work runs in worker threads. State snapshots and selection serialize;
-  reasoning callbacks can await other work without holding that lock. Attention
-  forwards, including selector capture and RCLC reasoning, share a process-wide
-  lock. HF and in-process vLLM use the same path.
-- Keep participating agents, histories and engines idle, unchanged and
-  exclusively owned until each bind, transfer, append, update, save or load
-  finishes. A sender is read in place, not snapshotted, and attention capture
-  temporarily changes process-global attention dispatch. A vLLM engine must
-  stay alive while agents or senders use its shared-weight view.
+- Model work runs in worker threads. The default fast CacheBack path for dense
+  Qwen3 takes no lock and never changes process-global attention dispatch, so a
+  transfer selects all its senders concurrently and concurrent transfers overlap.
+  Custom selectors, QSnap, ChunkKV and `backend="reference"` still serialize with
+  state snapshots and run in sender order. Reasoning callbacks always run in
+  sender order and can await other work without holding that lock. The reference
+  capture and reference reasoning forwards share a process-wide attention lock;
+  the static `latent_rollout` path calls the layers directly without it. HF and
+  in-process vLLM use the same path. If one sender fails or the transfer is
+  cancelled, RCLC waits for the other senders' worker threads before raising, and
+  nothing is delivered.
+- Keep participating agents and histories unchanged and exclusively owned
+  until each bind, transfer, append, update, save or load finishes. A sender is
+  read in place, not snapshotted, and the reference attention capture temporarily
+  changes process-global attention dispatch. A vLLM engine must stay alive while
+  agents or senders use its shared-weight view. It may serve other requests
+  meanwhile, except during the [one-token prefill capture](#one-token-prefill-capture).
 - Native generation and `update()` block and stay under your agent loop's
   control. Keep native model work in one serialized loop, not overlapping
   transfer or append on the same model. Async transfer does not make
@@ -343,6 +351,69 @@ it without rerunning it. `reasoning_context` and `reasoning_budget` require
 `reasoning`. See [GPU validation](development.md#gpu-validation) for tested
 paths; other custom algorithms and benchmark comparisons are unvalidated.
 
+### Latent thoughts
+
+A thought decides what one latent step feeds back. `rclc.latent_rollout` turns
+any thought into a `reasoning=` callable that handles caching, positions,
+request conditioning, budgets and the returned state:
+
+```python
+await rclc.transfer(senders, receivers, requests,
+                   reasoning=rclc.latent_rollout(rclc.thoughts.soft_embedding, steps=8))
+
+def my_thought(hidden: torch.Tensor, context: rclc.thoughts.ThoughtContext) -> torch.Tensor:
+    ...  # [1, 1, hidden] final-norm hidden row -> next [1, 1, hidden] input row
+```
+
+`rclc.latent_rollout(thought, *, steps, stop=None, fast=None)` returns a
+synchronous `rclc.LatentRollout`; `transfer` runs it in a worker. `steps` may not
+exceed the method's `max_positions`, so set `reasoning_budget` to at least
+`steps`. The thought receives a `ThoughtContext` with `step` (zero based),
+`model`, `embedding` (the input embedding weight), `embedding_norm()` (the float32
+mean row norm, computed once per rollout) and `logits(hidden)` (the output head).
+Treat all of them as read-only.
+
+| Thought in `rclc.thoughts` | Rule | Status |
+| --- | --- | --- |
+| `norm_match` | Rescale the hidden row to the mean input-embedding norm | The `latent_mass` rule |
+| `raw_hidden` | Feed the hidden row back unchanged | Experimental, quality untested |
+| `soft_embedding` | Softmax of the head's logits, then the probability-weighted embedding mix | Experimental, quality untested |
+
+Set the temperature with `partial(rclc.thoughts.soft_embedding, temperature=0.7)`.
+`latent_rollout(norm_match, steps=N)` returns the same rows and cache as
+`latent_mass_sync(state, steps=N)`; the CPU suite checks this bit for bit.
+
+`stop(hidden, row, context)` is an optional adaptive rule called after each row
+with copies of the hidden and new rows. Returning `True` (or a one-element true
+tensor) keeps that row and ends the rollout, so a rollout appends 1 to `steps`
+rows. [`examples/custom_latent.py`](../examples/custom_latent.py) combines a
+custom thought with a confidence stop.
+
+Every thought's row except `norm_match`'s is checked at every step: it must be a
+finite tensor shaped `[1, 1, hidden]` with the embedding table's dtype and device, or
+the rollout raises `ValueError` and nothing is delivered. A rollout of any thought
+other than `norm_match`, including the experimental `raw_hidden` and
+`soft_embedding`, is treated as a custom method, with private copies and result
+validation. `norm_match` rollouts skip both, like `latent_mass`, because they
+reproduce it bit for bit.
+
+`fast=None` uses a static rollout when the model is dense Qwen3 with SDPA
+attention and a layered Transformers cache; otherwise, including zero-copy
+`PagedKV` senders, it runs the reference path.
+The static rollout copies the sender cache once into preallocated per-layer K/V
+buffers sized for the request and all steps, then runs each step through the
+decoder layers directly with the same Transformers operations. It writes each new
+row in place and attends to the live prefix, with no model forward call, cache
+growth, cache clone or attention lock. On CPU it matched the reference rollout bit
+for bit in float32 and bfloat16 with both Transformers pins, in the tiny-model
+suite and a Qwen3-0.6B check (434 positions, 8 steps, with and without a
+request); CPU time was about the same as the reference there. `fast=True` requires
+it and raises otherwise; `fast=False` forces the reference forward, which
+`latent_mass` always uses. Its step function can also attend over the whole
+buffer under a mask, giving the static shapes a later CUDA-graph capture needs;
+that internal mode agrees only to float32 roundoff and is not exposed. GPU
+behaviour and speed are unmeasured.
+
 ### Custom methods
 
 ```python
@@ -380,63 +451,122 @@ sender and request and is reused for every receiver. See
 
 Use dense Qwen3 with **vLLM 0.11.1 / Torch 2.9.0 / Transformers 4.57.1**.
 Install `requirements/vllm.txt` in a separate Linux CUDA environment, then the
-package. This is the paper's Qwen engine path; Qwen3-8B A100 runs through this
-adapter are in [GPU validation](development.md#gpu-validation).
+package. This is the paper's Qwen engine path; Qwen3-8B A100 runs through the
+one-token prefill capture are in [GPU validation](development.md#gpu-validation).
+Zero-copy capture, below, is **not yet GPU-validated**; see the
+[GPU checks it needs](development.md#zero-copy-capture-gpu-checks).
 
 ```python
-import os
-os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
-
 from vllm import LLM
 
 import rclc
 
-llm = LLM(
-    model="Qwen/Qwen3-0.6B",
-    tensor_parallel_size=1,
-    enable_prefix_caching=False,
-    enforce_eager=True,
-    enable_prompt_embeds=True,
-    gpu_memory_utilization=0.45,
-    kv_transfer_config={
-        "kv_connector": "RCCCaptureConnector",
-        "kv_connector_module_path": "rclc.capture.connector",
-        "kv_role": "kv_both",
-    },
-)
-agent_x = rclc.bind(llm, backend="vllm", messages=history_x)
+llm = LLM("Qwen/Qwen3-0.6B", **rclc.vllm.engine_args(), gpu_memory_utilization=0.45)
+outputs = llm.generate(prompts, [rclc.vllm.capture_params(max_tokens=256) for _ in prompts])
+senders = [rclc.vllm.sender(llm, output) for output in outputs]
+await rclc.transfer(senders, receiver, "Who owns Cedar?")
+for sender in senders:
+    rclc.vllm.release(sender)  # Or drop the last reference.
 ```
 
-Capture must be enabled when the engine is created. The adapter supports one
-in-process, unquantized dense Qwen3 engine with a single KV cache group and full
-prompt state. Tensor parallel, sliding-window, hybrid, quantized and FP8 KV
+`engine_args()` returns the `LLM` keyword arguments capture needs: the
+`RCCCaptureConnector` `kv_transfer_config`, `enable_prompt_embeds=True`, prefix caching off, tensor parallel size one
+and eager execution. Keyword overrides replace the defaults except the capture
+settings. Call it before `LLM(...)`: it also sets
+`VLLM_ENABLE_V1_MULTIPROCESSING=0` and, on 0.11.1,
+`VLLM_ATTENTION_BACKEND=FLASH_ATTN` when unset, and raises if either is set to
+something else. The engine core must run in this process because rclc reads its
+KV pages and weights directly; vLLM 0.11.1 offers no other in-process switch, and
+`AsyncLLM` always runs the engine in another process.
+
+Installing rclc also registers a `vllm.general_plugins` entry point
+(`rclc.capture.plugin:register`). vLLM loads it in every engine process, so a
+hand-written `kv_transfer_config` can name `"kv_connector": "RCCCaptureConnector"`
+without a module path. `engine_args()` still passes the module path, so it keeps
+working when `VLLM_PLUGINS` excludes the plugin. Plugin loading inside a real
+engine is not yet GPU-validated.
+
+The adapter supports one in-process, unquantized dense Qwen3 engine with a single
+KV cache group. Tensor parallel, sliding-window, hybrid, quantized and FP8 KV
 caches are unsupported; keep `kv_cache_dtype="auto"`. Unsupported configuration
-raises `ValueError` at the connector or binding check. Capture copies request
-pages and never writes into the engine's cache pool.
+raises `ValueError` at the connector or binding check. Capture never writes into
+the engine's cache pool.
+
+### Zero-copy capture
+
+`capture_params(...)` marks an ordinary request: it builds `SamplingParams` from
+keyword arguments, or copies one you pass, and adds a fresh capture ID under
+`extra_args["kv_transfer_params"]`, which vLLM hands to the connector as
+`Request.kv_transfer_params`. Use one marked params object per prompt, with
+`n=1`; `capture_id(params)` returns the ID, or pass your own with
+`capture_id=...`. The request generates as usual. When it finishes with its
+prompt prefilled, the connector keeps its blocks (`request_finished` returns a
+delayed free) and records the block table. `RequestOutput.kv_transfer_params`
+then reads `{"rclc_capture": id, "rclc_pinned": True}`.
+
+`sender(llm, output)` reads that pinned prompt KV in place: there is no extra
+prefill, no rclc engine step and no dense copy. Pass `token_ids=...` when the
+output carries no prompt IDs, plus `input_embeds=...` for a `prompt_embeds`
+request. Its `past_key_values` is a `rclc.capture.paged.PagedKV`: `layers[i].keys`
+and `.values` gather one layer from the pages on each access, so selection reads
+the sender cache without copying it whole. `copy.deepcopy` of it returns an
+independent dense `DynamicCache`, which is what the reference selectors and
+reasoning use as their private copy.
+
+Lifetime rules:
+
+- A finished marked request stays pinned until it is claimed or discarded.
+  `discard_capture(id)` frees an unclaimed pin.
+- `sender` claims a pin once; a second claim raises. A failed claim (length or
+  layer mismatch) releases it.
+- `release(sender)`, `sender.past_key_values.release()` or garbage collection of
+  the view releases it, once. Later reads raise `ValueError`; dense copies stay
+  valid. States made with `dataclasses.replace` share the view.
+- The worker connector reports a released request from `get_finished`, and the
+  scheduler frees its blocks in that step. On 0.11.1 an idle engine does not
+  step, so the blocks return when the next request is scheduled, after that
+  first step.
+- A capture ID that marks more than one request (such as `n>1`) pins none;
+  `sender` raises. A request that finishes before its prompt prefill completes,
+  such as an early abort, is not pinned.
+- Do not call `llm.sleep`, reload weights or reset the KV cache while a view is
+  alive.
+
+The engine may keep serving other requests during `sender`, selection and
+`transfer`: pinned blocks are never reallocated, and rclc only reads them and the
+weights. `bind(llm, backend="vllm", prompt=exact_ids, request_id=id)` and
+`agent.update(exact_ids, request_id=id)` also accept a zero-copy capture ID.
+
+**Prefix caching.** In 0.11.1 a request's block table includes the shared
+prefix-cache blocks it hit. Full cached blocks are never written again, and their
+hashes chain the whole token prefix, so they hold this prompt's KV at the right
+positions. A pinned request keeps its reference count, so they cannot be evicted.
+`engine_args(prefix_caching=True)` therefore enables it for zero-copy capture on
+0.11.1 only. The one-token prefill capture and dense `request_capture` stay
+disabled on such an engine. 0.26.0 adds partial-block copy-on-write and deferred
+frees that this check does not cover, so it refuses prefix caching.
+
+### One-token prefill capture
+
+Bound agents with `messages`, `prompt=...` without `request_id`, `append` and
+`update` from a continuation use the original path. rclc submits a discarded
+one-token greedy request, steps the engine itself and copies the prompt KV
+densely. It needs prefix caching disabled and an **idle** engine; it raises
+otherwise. This is the only remaining `require_idle` check. `update` re-prefills
+the retained prefix plus output tokens, because `RequestOutput` does not expose
+its KV, and needs one spare context position. Binding, `sender`, transfer,
+`pop` and `update(..., request_id=...)` no longer require an idle engine.
 
 Continue as in [Bind an existing agent](#bind-an-existing-agent) with
 `llm.generate(**inputs)`. The engine supplies the tokenizer. `pop` returns
 `prompts={"prompt_embeds": ...}`, `sampling_params` with the reserved output cap
 and `use_tqdm=False`. You may edit `inputs["sampling_params"]` within that cap
-and with `n=1`; keep the prompt rows when recording a continuation.
+and with `n=1`; keep the prompt rows when recording a continuation. Rollout and
+selection use an HF-shaped view of the resident weights, loading no second
+checkpoint; leave GPU memory for these side passes.
 
-vLLM prefills token IDs or continuous rows and the connector gathers the prompt
-KV, as in the paper branch's Qwen engine. Rollout and selection use an HF-shaped
-view of the resident weights, loading no second checkpoint; leave GPU memory for
-captured pages and these side passes. The receiver re-prefills selected rows.
-With messages the first send captures lazily; with `prompt=...` binding captures
-at once. Capture uses a discarded one-token greedy request. `update` re-prefills
-the retained prefix plus output tokens, because `RequestOutput` does not expose
-its KV, and needs one spare context position. The engine's context limit applies.
-
-If your loop already captured the prompt, skip the second prefill with
-`rclc.bind(llm, backend="vllm", prompt=exact_ids, request_id=capture_id)` or
-`agent.update(exact_ids, request_id=capture_id)`, where `exact_ids` is the
-captured `[1, tokens]` prompt without generated tokens. For token generations,
-pass the complete prompt and output IDs to `agent.update(...)`. The lower-level
-interface registers the request in your submission loop before stepping; on
-0.11.1 the capture ID is the `add_request` ID:
+The lower-level dense interface registers a request in your submission loop
+before stepping; on 0.11.1 the capture ID is the `add_request` ID:
 
 ```python
 from rclc.vllm import request_capture, sender_from_vllm
@@ -457,16 +587,17 @@ the paper's HF-shaped model, cache and rows can build
 
 ### Opt-in vLLM 0.26.0
 
-Install `requirements/vllm-unstable.txt` in a **different environment**. It
-passed the Qwen3-8B GPU journey, but generation was slower than 0.11.1 in that
-workload. Opt in on the connector and binding (`allow_unstable=True`), and pass
-`attention_backend="FLASH_ATTN"` to `LLM` instead of the environment variable.
-Keep eager execution, prefix caching disabled and tensor parallel size one.
-0.26.0 returns a randomized internal request ID: register it after submission
-and before the first step, and use it for cleanup.
+Install `requirements/vllm-unstable.txt` in a **different environment**. Its
+one-token prefill path passed the Qwen3-8B GPU journey, but generation was slower
+than 0.11.1 in that workload. Opt in with
+`engine_args(allow_unstable=True)`, which adds `attention_backend="FLASH_ATTN"`,
+and with `allow_unstable=True` on `sender` and binding. Prefix caching stays
+disabled. For the dense interface, 0.26.0 returns a randomized internal request
+ID: register it after submission and before the first step, and use it for
+cleanup. Zero-copy capture avoids this, because the capture ID travels in the
+request's params.
 
 ```python
-kv_transfer_config["kv_connector_extra_config"] = {"allow_unstable": True}
 internal_id = llm.llm_engine.add_request(request_id, prompt, sampling_params)
 request_capture(internal_id)
 sender = sender_from_vllm(llm, internal_id, prompt_token_ids, allow_unstable=True)

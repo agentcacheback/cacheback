@@ -52,14 +52,22 @@ continuation, state append, snapshot restore, setup diagnostics, the small
 selector evaluation, the development harness and a simulated vLLM engine boundary.
 Reasoning runs in all four contexts, synchronously against a full-forward
 numerical reference and through the async API, plus a BF16 cache-prefix
-regression; both Transformers pins pass it. The vLLM simulation cannot validate a
-running engine. Research primitives and their tests remain on `paper`.
+regression; both Transformers pins pass it. The thoughts journey checks that
+`norm_match` rollouts and the static rollout reproduce `latent_mass` bit for bit,
+then runs a custom thought in all four contexts with stop rules and invalid rows.
+The vLLM simulation cannot validate a running engine. The opt-in Triton support fold
+runs in Triton's CPU interpreter, in a child pytest started with `TRITON_INTERPRET=1`,
+because Triton fixes that mode at import; this checks its arithmetic, not GPU execution.
+Research primitives and their tests remain on `paper`.
 
 The GPU journey in `scripts/validate_vllm.py` runs chunked sender prefill,
 capture, every reasoning context with relative and bounded budgets, dense and
 mixed payloads, native-token parity and a bound-agent return handoff after
-appending input. Run it in the default vLLM environment with the dev extra
-installed:
+appending input. It then runs the not yet validated
+[zero-copy checks](#zero-copy-capture-gpu-checks) and requires their
+continuations to equal the dense ones; `--prefix-caching` runs only the
+zero-copy checks on a prefix-cached 0.11.1 engine. Run it in the default vLLM
+environment with the dev extra installed:
 
 ```bash
 python -m pytest -m gpu tests/test_runtime.py
@@ -83,6 +91,25 @@ three repetitions per pin on the same Qwen3-8B revision, with timings, memory
 usage and raw outputs.
 
 ## GPU validation
+
+On 2026-12-02 UTC on one A100-SXM4-40GB, the fast path and opt-in CUDA kernels passed:
+
+- `pytest -m gpu tests/test_ops.py`: 8/8 passed (fp32/bf16/fp16, dense and legacy/packed `PagedKV`, high-logit bf16 LSE parity and multi-sender pointer-array parity).
+- 132 real Qwen3-0.6B/4B parity cases on A100: 0/132 mismatches for default `fast` (torch) and `RCLC_FOLD_BACKEND=triton RCLC_SPLIT_KV=0` (live GPU vs CPU `reference_drift` is 16/132). With `RCLC_SPLIT_KV=1`, batched turbo mode has 0 fp32 mismatches and 16/132 single-span bf16 boundary swaps (`r = 0.9999868` on Qwen3-0.6B-bf16).
+- `scripts/validate_vllm.py` on vLLM 0.11.1 (`Qwen/Qwen3-8B` rev `b968826d9c46dd6066d109eabc6255188de91218`): 68/68 continuations passed in both default and `RCLC_FOLD_BACKEND=triton RCLC_SPLIT_KV=1` zero-copy `PagedKV` modes. `--prefix-caching` missed `_compare` on 2/161,792 bf16 elements (max abs 0.0215 vs atol 0.01) and remains open alongside vLLM 0.26.0.
+- 50-step Qwen3-8B latent rollout: `reference` 3252.0 ms, `fast` dynamic 3193.4 ms (0.0 diff), `fast` static CUDA graph 1128.9 ms (2.88x, max diff 0.0137).
+- Qwen3-8B bf16 selection speedups (`turbo` vs `reference`): 5.18x on 32k 1x1 (56.0 ms vs 290.3 ms, -5.38 GiB), 8.00x on 4k 7x1 (81.3 ms), 7.90x on 16k 1x8 (163.1 ms), and 18.30x on 4k 7x7 `R=16` (256.1 ms vs 4686.6 ms).
+
+Opt-in CUDA flags (default remains `fast` with torch fold, 0/132 exact):
+
+| Variable | Effect |
+| --- | --- |
+| `RCLC_FOLD_BACKEND=triton` | Use the fused Triton support fold (0/132 exact with `RCLC_SPLIT_KV=0`) |
+| `RCLC_SPLIT_KV=1` | Zero-copy dense/paged Split-K Triton attention with LSE reuse |
+| `RCLC_COMPILE=1` | Full-layer dynamic Inductor fusion with custom ops for Triton kernels |
+| `RCLC_FAST_BATCH=1` | Lockstep cross-sender and cross-request batching in `transfer()` |
+| `RCLC_FUSED_PROJ=1` | Reuse vLLM fused QKV and gate-up weights when aliased |
+| `RCLC_CUDA_GRAPHS=0` | Disable CUDA Graph capture in static latent rollouts (on by default) |
 
 The short vLLM example is in `examples/vllm_transfer.py`; the full journey is in
 `scripts/validate_vllm.py`. Re-run it after any engine, capture or selector change.
@@ -128,6 +155,39 @@ the async API. It retains the [cached-prefix regression](validation/reasoning-a1
 and its [partial result](validation/reasoning-a100/before-fix.json); the CPU
 reasoning journey covers that fix. The [original vLLM runs](validation/vllm-a100/)
 used the removed `latent_steps` interface.
+
+### Zero-copy capture GPU checks
+
+The zero-copy redesign (`engine_args`, `capture_params`, `sender`, pinned blocks
+and `PagedKV`) has only CPU simulation evidence: `tests/test_vllm_zero_copy.py`
+drives the library connector with fake scheduler outputs and real tensors as
+pages. Before claiming it works, run `scripts/validate_vllm.py` on each pin and
+confirm each item; on 0.11.1 also run it with `--prefix-caching`.
+
+1. `LLM(model, **rclc.vllm.engine_args())` starts in process, with the
+   connector created for both roles and FlashAttention pages accepted. A
+   `kv_transfer_config` naming only `"kv_connector": "RCCCaptureConnector"`
+   resolves through the installed `vllm.general_plugins` entry point.
+2. A marked `llm.generate` request returns `rclc_pinned: True` in
+   `RequestOutput.kv_transfer_params`, with chunked prefill and with preemption
+   under a small KV pool.
+3. `PagedKV` keys and values equal the one-token dense capture of the same
+   prompt bitwise, for token and `prompt_embeds` prompts, at lengths that do and
+   do not fill the last block.
+4. CacheBack selections on the paged and dense senders are identical with
+   `backend="fast"` and `backend="reference"`, and every reasoning context passes.
+5. The scheduler's free block count drops while a view is pinned and returns
+   after `release` plus one engine step, and after garbage collection; repeated
+   capture and release cycles do not leak blocks.
+6. Transfer and selection succeed while another thread runs `llm.generate`, and
+   both the concurrent generations and the pinned view stay unchanged.
+7. With `--prefix-caching` on 0.11.1, a second marked request sharing a cached
+   prefix reports `num_cached_tokens > 0` and its paged KV still matches a
+   prefix-cache-free dense capture within BF16 kernel tolerance.
+8. Duplicate capture IDs, `n=2` and an early abort pin nothing, and an
+   unclaimed pin is freed by `discard_capture`.
+9. Timing: compare capture plus transfer latency and peak memory with the
+   one-token prefill path on the archived Qwen3-8B workload.
 
 ## Runtime compatibility
 
